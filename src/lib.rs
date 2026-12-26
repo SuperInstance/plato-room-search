@@ -33,8 +33,8 @@ pub struct Document {
     pub id: String,
     pub content: String,
     pub room: String,
-    pub field: String,     // "title", "body", "tag"
-    pub weight: f64,       // document-level boost
+    pub field: String, // "title", "body", "tag"
+    pub weight: f64,   // document-level boost
 }
 
 /// A search result with relevance score.
@@ -59,16 +59,21 @@ pub struct SearchConfig {
 
 impl Default for SearchConfig {
     fn default() -> Self {
-        Self { min_term_length: 2, max_results: 50, fuzzy_distance: 1,
-               bm25_k1: 1.2, bm25_b: 0.75 }
+        Self {
+            min_term_length: 2,
+            max_results: 50,
+            fuzzy_distance: 1,
+            bm25_k1: 1.2,
+            bm25_b: 0.75,
+        }
     }
 }
 
 /// Term posting: which documents contain this term and where.
 #[derive(Debug, Clone, Default)]
 struct Posting {
-    doc_ids: Vec<usize>,   // indices into the document list
-    positions: Vec<Vec<usize>>,  // character positions within each doc
+    doc_ids: Vec<usize>,        // indices into the document list
+    positions: Vec<Vec<usize>>, // character positions within each doc
     tf: HashMap<usize, usize>,  // term frequency per doc
 }
 
@@ -76,7 +81,7 @@ struct Posting {
 pub struct RoomSearch {
     config: SearchConfig,
     documents: Vec<Document>,
-    index: HashMap<String, Posting>,  // term → posting list
+    index: HashMap<String, Posting>, // term → posting list
     doc_lengths: Vec<usize>,
     avg_doc_length: f64,
     total_docs: usize,
@@ -86,8 +91,15 @@ pub struct RoomSearch {
 
 impl RoomSearch {
     pub fn new(config: SearchConfig) -> Self {
-        Self { config, documents: Vec::new(), index: HashMap::new(),
-               doc_lengths: Vec::new(), avg_doc_length: 0.0, total_docs: 0, df: HashMap::new() }
+        Self {
+            config,
+            documents: Vec::new(),
+            index: HashMap::new(),
+            doc_lengths: Vec::new(),
+            avg_doc_length: 0.0,
+            total_docs: 0,
+            df: HashMap::new(),
+        }
     }
 
     /// Add a document to the index.
@@ -140,42 +152,62 @@ impl RoomSearch {
         for term in &terms {
             // Exact match
             if let Some(posting) = self.index.get(term) {
-                self.bm25_score(term, posting, &mut scores);
+                self.bm25_score(posting, &mut scores);
                 for &doc_idx in &posting.doc_ids {
-                    matches.entry(doc_idx).or_default().push(term.clone());
+                    push_match(&mut matches, doc_idx, term);
                 }
             }
-            // Fuzzy match
+            // Fuzzy match. Terms at distance 0 are exact matches and were already
+            // scored above; scoring them again would double-count their weight.
             if self.config.fuzzy_distance > 0 {
                 for (idx_term, posting) in &self.index {
-                    if levenshtein(term, idx_term) <= self.config.fuzzy_distance {
-                        self.bm25_score(term, posting, &mut scores);
+                    let distance = levenshtein(term, idx_term);
+                    if distance > 0 && distance <= self.config.fuzzy_distance {
+                        self.bm25_score(posting, &mut scores);
                         for &doc_idx in &posting.doc_ids {
-                            matches.entry(doc_idx).or_default().push(idx_term.clone());
+                            push_match(&mut matches, doc_idx, idx_term);
                         }
                     }
                 }
             }
         }
 
-        let mut results: Vec<SearchResult> = scores.into_iter().map(|(doc_idx, score)| {
-            let doc = &self.documents[doc_idx];
-            SearchResult { doc_id: doc.id.clone(), score, room: doc.room.clone(),
-                         field: doc.field.clone(), matches: matches.remove(&doc_idx).unwrap_or_default() }
-        }).collect();
-        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        let mut results: Vec<SearchResult> = scores
+            .into_iter()
+            .map(|(doc_idx, score)| {
+                let doc = &self.documents[doc_idx];
+                SearchResult {
+                    doc_id: doc.id.clone(),
+                    score,
+                    room: doc.room.clone(),
+                    field: doc.field.clone(),
+                    matches: matches.remove(&doc_idx).unwrap_or_default(),
+                }
+            })
+            .collect();
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         results.truncate(self.config.max_results);
         results
     }
 
     /// Search within a specific room.
     pub fn search_room(&self, query: &str, room: &str) -> Vec<SearchResult> {
-        self.search(query).into_iter().filter(|r| r.room == room).collect()
+        self.search(query)
+            .into_iter()
+            .filter(|r| r.room == room)
+            .collect()
     }
 
     /// Search a specific field.
     pub fn search_field(&self, query: &str, field: &str) -> Vec<SearchResult> {
-        self.search(query).into_iter().filter(|r| r.field == field).collect()
+        self.search(query)
+            .into_iter()
+            .filter(|r| r.field == field)
+            .collect()
     }
 
     /// Get all terms in the index (useful for autocomplete).
@@ -186,12 +218,19 @@ impl RoomSearch {
     }
 
     /// Autocomplete: prefix matching on index terms.
+    ///
+    /// Results are sorted so that the same prefix always yields the same
+    /// completions, independent of hash iteration order.
     pub fn autocomplete(&self, prefix: &str, limit: usize) -> Vec<String> {
-        self.index.keys()
+        let mut completions: Vec<String> = self
+            .index
+            .keys()
             .filter(|t| t.starts_with(prefix))
-            .take(limit)
             .cloned()
-            .collect()
+            .collect();
+        completions.sort();
+        completions.truncate(limit);
+        completions
     }
 
     /// Document frequency for a term.
@@ -201,12 +240,15 @@ impl RoomSearch {
 
     /// Index statistics.
     pub fn stats(&self) -> SearchStats {
-        SearchStats { documents: self.total_docs, terms: self.index.len(),
-                     avg_doc_length: self.avg_doc_length,
-                     index_size_bytes: std::mem::size_of_val(&self.index) }
+        SearchStats {
+            documents: self.total_docs,
+            terms: self.index.len(),
+            avg_doc_length: self.avg_doc_length,
+            index_size_bytes: std::mem::size_of_val(&self.index),
+        }
     }
 
-    fn bm25_score(&self, term: &str, posting: &Posting, scores: &mut HashMap<usize, f64>) {
+    fn bm25_score(&self, posting: &Posting, scores: &mut HashMap<usize, f64>) {
         let n = self.total_docs as f64;
         let df = posting.doc_ids.len() as f64;
         let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
@@ -215,7 +257,8 @@ impl RoomSearch {
 
         for (&doc_idx, &tf) in &posting.tf {
             let dl = self.doc_lengths[doc_idx] as f64;
-            let tf_norm = (tf as f64 * (k1 + 1.0)) / (tf as f64 + k1 * (1.0 - b + b * dl / self.avg_doc_length.max(0.1)));
+            let tf_norm = (tf as f64 * (k1 + 1.0))
+                / (tf as f64 + k1 * (1.0 - b + b * dl / self.avg_doc_length.max(0.1)));
             let score = idf * tf_norm;
             *scores.entry(doc_idx).or_insert(0.0) += score;
         }
@@ -228,6 +271,14 @@ pub struct SearchStats {
     pub terms: usize,
     pub avg_doc_length: f64,
     pub index_size_bytes: usize,
+}
+
+/// Record a matched term for a document, keeping the list free of duplicates.
+fn push_match(matches: &mut HashMap<usize, Vec<String>>, doc_idx: usize, term: &str) {
+    let entry = matches.entry(doc_idx).or_default();
+    if !entry.iter().any(|t| t == term) {
+        entry.push(term.to_string());
+    }
 }
 
 /// Simple tokenizer: lowercase, split on non-alphanumeric, filter short terms.
@@ -245,15 +296,25 @@ fn levenshtein(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let m = a.len();
     let n = b.len();
-    if m == 0 { return n; }
-    if n == 0 { return m; }
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
     let mut dp = vec![vec![0; n + 1]; m + 1];
-    for i in 0..=m { dp[i][0] = i; }
-    for j in 0..=n { dp[0][j] = j; }
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
     for i in 1..=m {
         for j in 1..=n {
-            let cost = if a[i-1] == b[j-1] { 0 } else { 1 };
-            dp[i][j] = (dp[i-1][j] + 1).min(dp[i][j-1] + 1).min(dp[i-1][j-1] + cost);
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            dp[i][j] = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
         }
     }
     dp[m][n]
@@ -264,16 +325,33 @@ mod tests {
     use super::*;
 
     fn make_doc(id: &str, content: &str, room: &str) -> Document {
-        Document { id: id.into(), content: content.into(), room: room.into(),
-                   field: "body".into(), weight: 1.0 }
+        Document {
+            id: id.into(),
+            content: content.into(),
+            room: room.into(),
+            field: "body".into(),
+            weight: 1.0,
+        }
     }
 
     #[test]
     fn test_basic_search() {
         let mut engine = RoomSearch::new(SearchConfig::default());
-        engine.add_document(make_doc("1", "constraint theory snaps vectors to exact coordinates", "ct-lab"));
-        engine.add_document(make_doc("2", "tiles are the atomic unit of knowledge", "plato"));
-        engine.add_document(make_doc("3", "the forge trains models on GPU hardware", "forge"));
+        engine.add_document(make_doc(
+            "1",
+            "constraint theory snaps vectors to exact coordinates",
+            "ct-lab",
+        ));
+        engine.add_document(make_doc(
+            "2",
+            "tiles are the atomic unit of knowledge",
+            "plato",
+        ));
+        engine.add_document(make_doc(
+            "3",
+            "the forge trains models on GPU hardware",
+            "forge",
+        ));
         let results = engine.search("constraint theory");
         assert_eq!(results[0].doc_id, "1");
     }
@@ -290,11 +368,17 @@ mod tests {
 
     #[test]
     fn test_fuzzy() {
-        let mut config = SearchConfig::default();
-        config.fuzzy_distance = 2;
+        let config = SearchConfig {
+            fuzzy_distance: 2,
+            ..SearchConfig::default()
+        };
         let mut engine = RoomSearch::new(config);
-        engine.add_document(make_doc("1", "constraint theory is about exact geometry", "ct"));
-        let results = engine.search("constriant");  // typo
+        engine.add_document(make_doc(
+            "1",
+            "constraint theory is about exact geometry",
+            "ct",
+        ));
+        let results = engine.search("constriant"); // typo
         assert!(!results.is_empty());
     }
 
@@ -304,6 +388,72 @@ mod tests {
         engine.add_document(make_doc("1", "tile tilemap tiles tiling", "test"));
         let completions = engine.autocomplete("tile", 10);
         assert!(completions.len() >= 2);
+    }
+
+    #[test]
+    fn test_exact_match_is_not_double_scored() {
+        let doc = make_doc("1", "hello world", "room-a");
+        let mut with_fuzzy = RoomSearch::new(SearchConfig::default());
+        with_fuzzy.add_document(doc.clone());
+        let mut exact_only = RoomSearch::new(SearchConfig {
+            fuzzy_distance: 0,
+            ..SearchConfig::default()
+        });
+        exact_only.add_document(doc);
+
+        let fuzzy_results = with_fuzzy.search("hello");
+        let exact_results = exact_only.search("hello");
+        assert_eq!(fuzzy_results.len(), 1);
+        assert_eq!(exact_results.len(), 1);
+        assert!(
+            (fuzzy_results[0].score - exact_results[0].score).abs() < 1e-12,
+            "exact term scored twice: {} vs {}",
+            fuzzy_results[0].score,
+            exact_results[0].score
+        );
+        assert_eq!(fuzzy_results[0].matches, vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn test_matches_are_deduplicated() {
+        let mut engine = RoomSearch::new(SearchConfig::default());
+        engine.add_document(make_doc("1", "hello hello hello", "room-a"));
+        let results = engine.search("hello");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].matches, vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn test_autocomplete_is_deterministic() {
+        let mut engine = RoomSearch::new(SearchConfig::default());
+        for (i, content) in ["tile", "tilemap", "tiles", "tiling", "tiled"]
+            .iter()
+            .enumerate()
+        {
+            engine.add_document(make_doc(&i.to_string(), content, "room-a"));
+        }
+        let completions = engine.autocomplete("tile", 10);
+        let mut expected = vec![
+            "tile".to_string(),
+            "tiled".to_string(),
+            "tilemap".to_string(),
+            "tiles".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(completions, expected);
+        // A limit must select a deterministic prefix of the sorted list.
+        assert_eq!(engine.autocomplete("tile", 2), vec!["tile", "tiled"]);
+    }
+
+    #[test]
+    fn test_levenshtein_distances() {
+        assert_eq!(levenshtein("", ""), 0);
+        assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("abc", ""), 3);
+        assert_eq!(levenshtein("abc", "abc"), 0);
+        assert_eq!(levenshtein("kitten", "sitting"), 3);
+        assert_eq!(levenshtein("constraint", "constriant"), 2);
+        assert_eq!(levenshtein("flaw", "lawn"), 2);
     }
 
     #[test]
