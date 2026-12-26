@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+.pytest_cache/
+.tox/
+.venv/
+venv/
+
+# Rust
+/target/
+# This crate is a library, so the lock file is not committed.
+/Cargo.lock
