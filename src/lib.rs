@@ -3,26 +3,11 @@
 //! Full-text search for PLATO rooms. Inverted index with BM25 ranking, fuzzy matching,
 //! and field-scoped queries.
 //!
-//! ## Why Rust
-//!
-//! Search is latency-critical. Python's regex + dict overhead adds 10-50ms per query
-//! on large indexes. Rust gives us:
-//! - Zero-copy string slicing for tokenization
-//! - HashMap with SipHash for O(1) term lookups
-//! - Rayon-ready for parallel index builds
-//! - WASM compilation for client-side search
-//!
-//! ## Alternatives
-//!
-//! - **Tantivy**: Full Lucene-equivalent in Rust. Overkill for room-scale (<100K docs).
-//!   We'd add tantivy if we need faceting, phrase queries, or geosearch.
-//!
-//! - **Elasticsearch**: Network hop + JSON parse adds 5-20ms latency. Only worth it
-//!   for cross-fleet federated search (>10M docs).
-//!
-//! - **SQLite FTS5**: Good option if we want persistent search. Could add as a backend.
-//!
-//! - **Python (current)**: Fine for prototyping. Breaks down at >50K tiles per room.
+//! The notes on the choice of language and alternatives are in ARCHITECTURE.md.
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -84,6 +69,7 @@ pub struct RoomSearch {
     index: HashMap<String, Posting>, // term → posting list
     doc_lengths: Vec<usize>,
     avg_doc_length: f64,
+    total_length: usize,
     total_docs: usize,
     /// term → document frequency (how many docs contain this term)
     df: HashMap<String, usize>,
@@ -97,13 +83,18 @@ impl RoomSearch {
             index: HashMap::new(),
             doc_lengths: Vec::new(),
             avg_doc_length: 0.0,
+            total_length: 0,
             total_docs: 0,
             df: HashMap::new(),
         }
     }
 
     /// Add a document to the index.
-    pub fn add_document(&mut self, doc: Document) {
+    /// Returns false, adding nothing, if `weight` is negative or not finite.
+    pub fn add_document(&mut self, doc: Document) -> bool {
+        if !(doc.weight.is_finite() && doc.weight >= 0.0) {
+            return false;
+        }
         let doc_idx = self.documents.len();
         let tokens = tokenize(&doc.content, self.config.min_term_length);
         self.doc_lengths.push(tokens.len());
@@ -111,12 +102,13 @@ impl RoomSearch {
         let mut seen_terms: HashSet<String> = HashSet::new();
         for (pos, token) in tokens.iter().enumerate() {
             let posting = self.index.entry(token.clone()).or_default();
-            if !posting.doc_ids.contains(&doc_idx) {
+            if posting.doc_ids.last() != Some(&doc_idx) {
                 posting.doc_ids.push(doc_idx);
                 posting.positions.push(Vec::new());
             }
-            let idx = posting.doc_ids.iter().position(|&i| i == doc_idx).unwrap();
-            posting.positions[idx].push(pos);
+            if let Some(positions) = posting.positions.last_mut() {
+                positions.push(pos);
+            }
             *posting.tf.entry(doc_idx).or_insert(0) += 1;
             seen_terms.insert(token.clone());
         }
@@ -128,8 +120,9 @@ impl RoomSearch {
 
         self.documents.push(doc);
         self.total_docs = self.documents.len();
-        let total_len: usize = self.doc_lengths.iter().sum();
-        self.avg_doc_length = total_len as f64 / self.total_docs.max(1) as f64;
+        self.total_length += self.doc_lengths[doc_idx];
+        self.avg_doc_length = self.total_length as f64 / self.total_docs.max(1) as f64;
+        true
     }
 
     /// Add multiple documents (batch).
@@ -140,7 +133,18 @@ impl RoomSearch {
     }
 
     /// Search the index. Returns results sorted by BM25 score.
+    ///
+    /// Empty also when `bm25_k1` is negative or not finite, or `bm25_b` is
+    /// outside `0..=1`. Words over 64 characters are matched exactly only.
     pub fn search(&self, query: &str) -> Vec<SearchResult> {
+        self.ranked(query, |_| true)
+    }
+
+    fn ranked(&self, query: &str, keep: impl Fn(&Document) -> bool) -> Vec<SearchResult> {
+        let k1 = self.config.bm25_k1;
+        if !(k1.is_finite() && k1 >= 0.0 && (0.0..=1.0).contains(&self.config.bm25_b)) {
+            return Vec::new();
+        }
         let terms = tokenize(query, self.config.min_term_length);
         if terms.is_empty() {
             return Vec::new();
@@ -159,8 +163,11 @@ impl RoomSearch {
             }
             // Fuzzy match. Terms at distance 0 are exact matches and were already
             // scored above; scoring them again would double-count their weight.
-            if self.config.fuzzy_distance > 0 {
+            if self.config.fuzzy_distance > 0 && term.chars().count() <= MAX_FUZZY_CHARS {
                 for (idx_term, posting) in &self.index {
+                    if idx_term.chars().count() > MAX_FUZZY_CHARS {
+                        continue;
+                    }
                     let distance = levenshtein(term, idx_term);
                     if distance > 0 && distance <= self.config.fuzzy_distance {
                         self.bm25_score(posting, &mut scores);
@@ -172,7 +179,16 @@ impl RoomSearch {
             }
         }
 
-        let mut results: Vec<SearchResult> = scores
+        // ties are broken by insertion order
+        let mut scored: Vec<(usize, f64)> = scores
+            .into_iter()
+            .filter(|&(doc_idx, _)| keep(&self.documents[doc_idx]))
+            .map(|(doc_idx, score)| (doc_idx, score * self.documents[doc_idx].weight))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(self.config.max_results);
+
+        scored
             .into_iter()
             .map(|(doc_idx, score)| {
                 let doc = &self.documents[doc_idx];
@@ -184,30 +200,17 @@ impl RoomSearch {
                     matches: matches.remove(&doc_idx).unwrap_or_default(),
                 }
             })
-            .collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(self.config.max_results);
-        results
+            .collect()
     }
 
     /// Search within a specific room.
     pub fn search_room(&self, query: &str, room: &str) -> Vec<SearchResult> {
-        self.search(query)
-            .into_iter()
-            .filter(|r| r.room == room)
-            .collect()
+        self.ranked(query, |d| d.room == room)
     }
 
     /// Search a specific field.
     pub fn search_field(&self, query: &str, field: &str) -> Vec<SearchResult> {
-        self.search(query)
-            .into_iter()
-            .filter(|r| r.field == field)
-            .collect()
+        self.ranked(query, |d| d.field == field)
     }
 
     /// Get all terms in the index (useful for autocomplete).
@@ -222,10 +225,11 @@ impl RoomSearch {
     /// Results are sorted so that the same prefix always yields the same
     /// completions, independent of hash iteration order.
     pub fn autocomplete(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let prefix = prefix.to_lowercase();
         let mut completions: Vec<String> = self
             .index
             .keys()
-            .filter(|t| t.starts_with(prefix))
+            .filter(|t| t.starts_with(&prefix))
             .cloned()
             .collect();
         completions.sort();
@@ -235,7 +239,7 @@ impl RoomSearch {
 
     /// Document frequency for a term.
     pub fn doc_freq(&self, term: &str) -> usize {
-        *self.df.get(term).unwrap_or(&0)
+        *self.df.get(&term.to_lowercase()).unwrap_or(&0)
     }
 
     /// Index statistics.
@@ -244,7 +248,16 @@ impl RoomSearch {
             documents: self.total_docs,
             terms: self.index.len(),
             avg_doc_length: self.avg_doc_length,
-            index_size_bytes: std::mem::size_of_val(&self.index),
+            // terms and posting entries; map overhead is not counted
+            index_size_bytes: self
+                .index
+                .iter()
+                .map(|(term, p)| {
+                    let entries =
+                        p.doc_ids.len() * 4 + p.positions.iter().map(Vec::len).sum::<usize>();
+                    term.len() + entries * std::mem::size_of::<usize>()
+                })
+                .sum(),
         }
     }
 
@@ -285,12 +298,15 @@ fn push_match(matches: &mut HashMap<usize, Vec<String>>, doc_idx: usize, term: &
 fn tokenize(text: &str, min_len: usize) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.len() >= min_len)
+        .filter(|s| s.chars().count() >= min_len.max(1))
         .map(String::from)
         .collect()
 }
 
 /// Levenshtein distance for fuzzy matching.
+/// Longer words are not matched fuzzily: the cost grows with the square.
+const MAX_FUZZY_CHARS: usize = 64;
+
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
