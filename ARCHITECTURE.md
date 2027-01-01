@@ -1,5 +1,7 @@
 # Architecture: plato-room-search
 
+> The timing and memory figures below are estimates from the design stage; this repository has no benchmark that measures them.
+
 ## Language Choice: Rust
 
 ### Why Rust over Python
